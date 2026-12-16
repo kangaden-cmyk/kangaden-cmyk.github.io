@@ -1,0 +1,10 @@
+name = "muse-switcher-hub"
+main = "src/index.js"
+compatibility_date = "2024-11-01"
+workers_dev = true
+
+# KV penyimpanan pesan. Saat deploy lewat tombol Deploy to Cloudflare,
+# namespace dibuat otomatis. Token hub JANGAN ditulis di sini:
+# set secret HUB_TOKEN di dashboard Worker setelah deploy.
+[[kv_namespaces]]
+binding = "HUB_KV"
