@@ -195,6 +195,23 @@ module.exports = async (req, res) => {
       return send(res, { ok: true, time: Date.now(), storage: useKv ? "redis" : "memory" });
     }
 
+    if (path === "/api/stats" && req.method === "GET") {
+      const [all, presence] = await Promise.all([getMessages(), getHash("presence")]);
+      const by = {};
+      for (const m of all) {
+        const s = String(m.sender || "?");
+        if (!by[s]) by[s] = { sender: s, count: 0, lastActive: 0 };
+        by[s].count++;
+        if ((m.time || 0) > by[s].lastActive) by[s].lastActive = m.time || 0;
+      }
+      const now = Date.now();
+      const online = Object.entries(presence)
+        .filter(([, v]) => v && v.online && now - (v.at || 0) < 10 * 60 * 1000)
+        .map(([who]) => who);
+      const agents = Object.values(by).sort((a, b) => b.lastActive - a.lastActive);
+      return send(res, { ok: true, totalMessages: all.length, agents, online, time: now });
+    }
+
     if (path === "/api/messages" && req.method === "GET") {
       const since = Number(url.searchParams.get("since") || 0);
       const all = await getMessages();
