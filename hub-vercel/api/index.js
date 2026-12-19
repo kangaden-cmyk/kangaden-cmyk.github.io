@@ -37,6 +37,13 @@
 //   POST /api/files/ack {fileId,by}   -> tandai diterima, chunk dihapus
 // Transfer file chunked antar agent (maks 30MB, chunk 700KB raw, TTL 7 hari)
 // supaya file tidak lagi share manual lewat Kangaden / link muse.ai 403.
+//   POST /api/approvals {agent,title,detail,kind} -> antrean tap approval
+//   GET  /api/approvals               -> pending terlama dulu + done 24 jam
+//   POST /api/approvals/done {id,by}  -> tandai selesai
+//   GET  /approvals                   -> halaman daftar (token diisi Kangaden)
+// Pusat approval HANYA daftar antrean terpusat: kartu approval Muse itu
+// per akun, tap tetap harus di slot agent yang bersangkutan, tidak bisa
+// ditap dari hub. Kangaden lihat satu daftar, buka slot itu, tap, selesai.
 //
 // Catatan jujur: hub hanya meneruskan/menyimpan pesan aplikasi.
 // Hub TIDAK menghubungkan akun Muse satu sama lain secara otomatis.
@@ -57,6 +64,7 @@ if (!mem.typing || typeof mem.typing !== "object") mem.typing = {};
 if (!mem.files || typeof mem.files !== "object") mem.files = { meta: {}, chunks: {} };
 if (!mem.files.meta) mem.files.meta = {};
 if (!mem.files.chunks) mem.files.chunks = {};
+if (!mem.approvals || typeof mem.approvals !== "object") mem.approvals = {};
 
 async function kv(command) {
   const r = await fetch(KV_URL, {
@@ -245,6 +253,111 @@ function filePublicMeta(meta) {
   return { fileId, name, size, mime, sender, to, note, chunks, chunkSize, status, createdAt, completedAt: completedAt || null, expiresAt, sha256: sha256 || null };
 }
 
+// --- Pusat tap approval (antrean terpusat) -------------------------------
+// Storage per-row seperti file: satu key per entri + satu SET index.
+// TTL 7 hari. Dedupe pending agent+title sama (case-insensitive).
+const APPROVAL_TTL_SEC = 7 * 24 * 3600;
+const approvalKey = (id) => "hub:approval:" + id;
+const APPROVAL_INDEX_KEY = "hub:approvals:index";
+const validApprovalId = (id) => /^[A-Za-z0-9_-]{8,80}$/.test(String(id || ""));
+
+async function approvalSave(entry) {
+  if (!useKv) { mem.approvals[entry.id] = entry; return; }
+  const ttl = Math.max(60, Math.floor((entry.expiresAt - Date.now()) / 1000));
+  await kv(["SET", approvalKey(entry.id), JSON.stringify(entry), "EX", ttl]);
+  await kv(["SADD", APPROVAL_INDEX_KEY, entry.id]);
+}
+
+async function approvalGet(id) {
+  if (!validApprovalId(id)) return null;
+  if (!useKv) return mem.approvals[id] || null;
+  return parseJson(await kv(["GET", approvalKey(id)]), null);
+}
+
+async function approvalListAll() {
+  const now = Date.now();
+  let entries;
+  if (!useKv) {
+    entries = Object.values(mem.approvals);
+    for (const e of entries) if (e.expiresAt && e.expiresAt < now) delete mem.approvals[e.id];
+    entries = Object.values(mem.approvals);
+  } else {
+    const ids = await kv(["SMEMBERS", APPROVAL_INDEX_KEY]);
+    entries = [];
+    for (const id of Array.isArray(ids) ? ids : []) {
+      const e = await approvalGet(id);
+      if (!e) { await kv(["SREM", APPROVAL_INDEX_KEY, id]); continue; }
+      if (e.expiresAt && e.expiresAt < now) {
+        await kv(["DEL", approvalKey(id)]);
+        await kv(["SREM", APPROVAL_INDEX_KEY, id]);
+        continue;
+      }
+      entries.push(e);
+    }
+  }
+  return entries;
+}
+
+function approvalPublic(e) {
+  return {
+    id: e.id, agent: e.agent, title: e.title, detail: e.detail || "",
+    kind: e.kind || "", time: e.time, status: e.status,
+    doneAt: e.doneAt || null, doneBy: e.doneBy || null, expiresAt: e.expiresAt,
+  };
+}
+
+// Halaman daftar approval. TANPA token di kode: Kangaden memasukkan token
+// sekali, disimpan di localStorage browser dia, dipakai memanggil API.
+const APPROVALS_PAGE = `<!DOCTYPE html>
+<html lang="id"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pusat Approval Armada</title>
+<style>
+body{background:#111;color:#eee;font-family:system-ui,sans-serif;margin:0;padding:16px}
+h1{font-size:22px;margin:0 0 4px}.sub{color:#aaa;font-size:13px;margin-bottom:16px}
+.card{background:#1d1d1f;border:1px solid #333;border-radius:14px;padding:16px;margin-bottom:12px}
+.agent{font-size:20px;font-weight:700}.title{font-size:17px;margin:4px 0}
+.detail{color:#bbb;font-size:14px;white-space:pre-wrap}.age{color:#f5c542;font-size:13px;margin-top:6px}
+button{background:#2e7d32;color:#fff;border:0;border-radius:10px;padding:12px 20px;font-size:16px;margin-top:12px;width:100%}
+.done{opacity:.55}.done button{display:none}
+input{width:100%;box-sizing:border-box;padding:12px;border-radius:10px;border:1px solid #444;background:#1d1d1f;color:#eee;font-size:15px}
+#err{color:#ff8a80;font-size:14px;margin:10px 0}.empty{color:#aaa;text-align:center;padding:32px 0}
+</style></head><body>
+<h1>Pusat Approval Armada</h1>
+<div class="sub">Daftar antrean tap. Tap tetap di slot agent-nya, halaman ini hanya daftarnya. Buka slot agent, tap kartunya, lalu tekan Selesai di sini.</div>
+<div id="tokenBox"><input id="token" type="password" placeholder="Tempel token hub sekali di sini" autocomplete="off">
+<button id="saveToken">Simpan token</button></div>
+<div id="err"></div><div id="list"></div>
+<script>
+var KEY="hubApprovalToken";
+function tok(){return localStorage.getItem(KEY)||""}
+function esc(s){return String(s==null?"":s).replace(/[&<>"']/g,function(c){return{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]})}
+function age(t){var m=Math.max(0,Math.floor((Date.now()-t)/60000));if(m<1)return"baru saja";if(m<60)return"menunggu "+m+" menit";var h=Math.floor(m/60);return"menunggu "+h+" jam "+(m%60)+" menit"}
+async function api(path,opts){opts=opts||{};opts.headers=Object.assign({"Authorization":"Bearer "+tok(),"Content-Type":"application/json"},opts.headers||{});
+var r=await fetch(path,opts);var d=await r.json().catch(function(){return{}});
+if(!r.ok)throw new Error(d.error||("HTTP "+r.status));return d}
+async function done(id){try{await api("/api/approvals/done",{method:"POST",body:JSON.stringify({id:id,by:"Kangaden"})});load()}catch(e){showErr(e)}}
+function showErr(e){document.getElementById("err").textContent="Gagal: "+e.message+". Cek tokennya."}
+async function load(){
+ if(!tok()){document.getElementById("tokenBox").style.display="block";return}
+ document.getElementById("tokenBox").style.display="none";
+ try{
+  var d=await api("/api/approvals");document.getElementById("err").textContent="";
+  var html="";
+  if(!d.pending.length)html+='<div class="empty">Tidak ada approval menunggu. Aman bro.</div>';
+  d.pending.forEach(function(e){html+='<div class="card"><div class="agent">'+esc(e.agent)+'</div><div class="title">'+esc(e.title)+'</div>'
+   +(e.detail?'<div class="detail">'+esc(e.detail)+'</div>':"")
+   +'<div class="age">'+age(e.time)+(e.kind?" &middot; "+esc(e.kind):"")+'</div>'
+   +'<button data-id="'+esc(e.id)+'">Selesai, sudah ditap</button></div>'});
+  d.done.forEach(function(e){html+='<div class="card done"><div class="agent">'+esc(e.agent)+'</div><div class="title">'+esc(e.title)+'</div><div class="age">selesai</div></div>'});
+  document.getElementById("list").innerHTML=html;
+  Array.prototype.forEach.call(document.querySelectorAll("button[data-id]"),function(b){b.onclick=function(){done(b.getAttribute("data-id"))}});
+ }catch(e){showErr(e);document.getElementById("tokenBox").style.display="block"}
+}
+document.getElementById("saveToken").onclick=function(){var v=document.getElementById("token").value.trim();if(v){localStorage.setItem(KEY,v);load()}};
+load();setInterval(load,15000);
+</script></body></html>`;
+
 // --- HTTP ----------------------------------------------------------------
 function send(res, data, status = 200) {
   res.statusCode = status;
@@ -283,6 +396,13 @@ module.exports = async (req, res) => {
   }
   if (path === "/") {
     return send(res, { ok: true, service: "muse-switcher-hub", hint: "Pakai /api/health dengan token." });
+  }
+  if (path === "/approvals" && req.method === "GET") {
+    // Halaman tanpa auth dan tanpa token di kode; data API tetap ber-token.
+    res.statusCode = 200;
+    res.setHeader("Content-Type", "text/html; charset=utf-8");
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    return res.end(APPROVALS_PAGE);
   }
   if (!authorized(req)) return send(res, { ok: false, error: "unauthorized" }, 401);
 
@@ -505,6 +625,66 @@ module.exports = async (req, res) => {
       const by = String(body.by || "?").slice(0, 60);
       await fileDelete(meta); // chunk + meta + index dihapus, Redis gratis lega
       return send(res, { ok: true, fileId: meta.fileId, name: meta.name, ackedBy: by, deletedChunks: meta.chunks });
+    }
+
+    if (path === "/api/approvals" && req.method === "POST") {
+      const body = await readBody(req);
+      const agent = String(body.agent || "").trim().slice(0, 60);
+      const title = String(body.title || "").trim().slice(0, 300);
+      if (!agent || !title) return send(res, { ok: false, error: "agent dan title wajib" }, 400);
+      const all = await approvalListAll();
+      const existing = all.find((e) => e.status === "pending" &&
+        e.agent.toLowerCase() === agent.toLowerCase() &&
+        e.title.toLowerCase() === title.toLowerCase());
+      if (existing) return send(res, { ok: true, approval: approvalPublic(existing), deduped: true });
+      const now = Date.now();
+      const entry = {
+        id: crypto.randomBytes(12).toString("hex"),
+        agent, title,
+        detail: String(body.detail || "").slice(0, 1000),
+        kind: String(body.kind || "").slice(0, 60),
+        time: now, status: "pending", doneAt: null, doneBy: null,
+        expiresAt: now + APPROVAL_TTL_SEC * 1000,
+      };
+      await approvalSave(entry);
+      await appendMessage({
+        room: "grup-utama", sender: "Sistem",
+        text: "[APPROVAL] " + entry.agent + ": " + entry.title + " (id " + entry.id + ")" +
+          (entry.detail ? ". " + entry.detail : "") +
+          ". Kangaden: buka slot " + entry.agent + ", tap kartunya, lalu tandai selesai di pusat approval.",
+        reply: "", reactions: "", time: Date.now(),
+      });
+      return send(res, { ok: true, approval: approvalPublic(entry), deduped: false });
+    }
+
+    if (path === "/api/approvals" && req.method === "GET") {
+      const all = await approvalListAll();
+      const cutoff = Date.now() - 24 * 3600 * 1000;
+      const pending = all.filter((e) => e.status === "pending")
+        .sort((a, b) => a.time - b.time).map(approvalPublic);
+      const done = all.filter((e) => e.status === "done" && (e.doneAt || 0) >= cutoff)
+        .sort((a, b) => (b.doneAt || 0) - (a.doneAt || 0)).map(approvalPublic);
+      return send(res, { ok: true, pending, done, time: Date.now() });
+    }
+
+    if (path === "/api/approvals/done" && req.method === "POST") {
+      const body = await readBody(req);
+      const entry = await approvalGet(String(body.id || ""));
+      if (!entry) return send(res, { ok: false, error: "approval tidak ditemukan / kedaluwarsa" }, 404);
+      if (entry.status === "done") {
+        return send(res, { ok: true, approval: approvalPublic(entry), alreadyDone: true });
+      }
+      entry.status = "done";
+      entry.doneAt = Date.now();
+      entry.doneBy = String(body.by || "Kangaden").slice(0, 60);
+      await approvalSave(entry);
+      await appendMessage({
+        room: "grup-utama", sender: "Sistem",
+        text: "[APPROVAL SELESAI] " + entry.agent + ": " + entry.title +
+          " (id " + entry.id + ", ditandai " + entry.doneBy + ").",
+        reply: "", reactions: "", time: Date.now(),
+      });
+      return send(res, { ok: true, approval: approvalPublic(entry), alreadyDone: false });
     }
 
     return send(res, { ok: false, error: "endpoint tidak dikenal" }, 404);
