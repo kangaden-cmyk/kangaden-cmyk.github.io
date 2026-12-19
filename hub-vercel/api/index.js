@@ -28,6 +28,15 @@
 //   POST /api/absen {room,sender}     -> pesan absen + daftar hadir dari presence
 //   POST /api/presence {who,online}
 //   GET  /api/presence                -> {presence:[{who,online,at}]}
+//   POST /api/files/init {name,size,mime,sender,to,note} -> {fileId,chunkSize,chunks}
+//   POST /api/files/chunk {fileId,index,dataBase64}
+//   POST /api/files/complete {fileId} -> siap + pesan [FILE] ke grup-utama
+//   GET  /api/files/list?to=<nama>    -> file siap untuk penerima itu
+//   GET  /api/files/meta?fileId=      -> metadata satu file
+//   GET  /api/files/chunk?fileId=&index= -> {dataBase64,...}
+//   POST /api/files/ack {fileId,by}   -> tandai diterima, chunk dihapus
+// Transfer file chunked antar agent (maks 30MB, chunk 700KB raw, TTL 7 hari)
+// supaya file tidak lagi share manual lewat Kangaden / link muse.ai 403.
 //
 // Catatan jujur: hub hanya meneruskan/menyimpan pesan aplikasi.
 // Hub TIDAK menghubungkan akun Muse satu sama lain secara otomatis.
@@ -45,6 +54,9 @@ const mem = globalThis.__hubStore;
 if (!Array.isArray(mem.messages)) mem.messages = [];
 if (!mem.presence || typeof mem.presence !== "object") mem.presence = {};
 if (!mem.typing || typeof mem.typing !== "object") mem.typing = {};
+if (!mem.files || typeof mem.files !== "object") mem.files = { meta: {}, chunks: {} };
+if (!mem.files.meta) mem.files.meta = {};
+if (!mem.files.chunks) mem.files.chunks = {};
 
 async function kv(command) {
   const r = await fetch(KV_URL, {
@@ -147,6 +159,90 @@ async function getHash(name) {
 async function setHashField(name, field, value) {
   if (!useKv) { mem[name][field] = value; return; }
   await kv(["HSET", "hub:" + name + ":v2", field, JSON.stringify(value)]);
+}
+
+// --- Transfer file chunked antar agent -----------------------------------
+// Storage per-row: satu key metadata per file + satu key per chunk, plus
+// satu SET index berisi fileId. Tidak ada JSON raksasa berisi semua file.
+// Redis: meta/chunk di-SET dengan EX 7 hari. Index tidak di-expire (isinya
+// banyak file); entri kedaluwarsa dibersihkan saat init/list (meta hilang
+// karena EXPIRE atau expiresAt lewat -> chunk + index dibersihkan).
+const FILE_MAX_SIZE = 30 * 1024 * 1024;
+const FILE_CHUNK_SIZE = 700 * 1024; // raw; base64 ~933KB, aman < limit 4.5MB
+const FILE_TTL_SEC = 7 * 24 * 3600;
+const fileMetaKey = (id) => "hub:file:meta:" + id;
+const fileChunkKey = (id, i) => "hub:file:chunk:" + id + ":" + i;
+const FILE_INDEX_KEY = "hub:files:index";
+const validFileId = (id) => /^[A-Za-z0-9_-]{8,80}$/.test(String(id || ""));
+
+async function fileSaveMeta(meta) {
+  if (!useKv) { mem.files.meta[meta.fileId] = meta; return; }
+  const ttl = Math.max(60, Math.floor((meta.expiresAt - Date.now()) / 1000));
+  await kv(["SET", fileMetaKey(meta.fileId), JSON.stringify(meta), "EX", ttl]);
+  await kv(["SADD", FILE_INDEX_KEY, meta.fileId]);
+}
+
+async function fileGetMeta(fileId) {
+  if (!validFileId(fileId)) return null;
+  if (!useKv) return mem.files.meta[fileId] || null;
+  return parseJson(await kv(["GET", fileMetaKey(fileId)]), null);
+}
+
+async function fileDelete(meta) {
+  const keys = [];
+  for (let i = 0; i < (meta.chunks || 0); i++) keys.push(fileChunkKey(meta.fileId, i));
+  if (!useKv) {
+    delete mem.files.meta[meta.fileId];
+    for (let i = 0; i < (meta.chunks || 0); i++) delete mem.files.chunks[meta.fileId + ":" + i];
+    return;
+  }
+  if (keys.length) await kv(["DEL", ...keys]);
+  await kv(["DEL", fileMetaKey(meta.fileId)]);
+  await kv(["SREM", FILE_INDEX_KEY, meta.fileId]);
+}
+
+async function fileCleanupExpired() {
+  const now = Date.now();
+  if (!useKv) {
+    for (const meta of Object.values(mem.files.meta)) {
+      if (meta.expiresAt && meta.expiresAt < now) await fileDelete(meta);
+    }
+    return;
+  }
+  const ids = await kv(["SMEMBERS", FILE_INDEX_KEY]);
+  for (const id of Array.isArray(ids) ? ids : []) {
+    const meta = await fileGetMeta(id);
+    if (!meta) { await kv(["SREM", FILE_INDEX_KEY, id]); continue; }
+    if (meta.expiresAt && meta.expiresAt < now) await fileDelete(meta);
+  }
+}
+
+async function fileListMetas() {
+  if (!useKv) return Object.values(mem.files.meta);
+  const ids = await kv(["SMEMBERS", FILE_INDEX_KEY]);
+  const out = [];
+  for (const id of Array.isArray(ids) ? ids : []) {
+    const meta = await fileGetMeta(id);
+    if (meta) out.push(meta);
+  }
+  return out;
+}
+
+async function fileChunkCountPresent(meta) {
+  if (!useKv) {
+    let n = 0;
+    for (let i = 0; i < meta.chunks; i++) if (mem.files.chunks[meta.fileId + ":" + i] != null) n++;
+    return n;
+  }
+  const keys = [];
+  for (let i = 0; i < meta.chunks; i++) keys.push(fileChunkKey(meta.fileId, i));
+  if (!keys.length) return 0;
+  return Number(await kv(["EXISTS", ...keys])) || 0;
+}
+
+function filePublicMeta(meta) {
+  const { fileId, name, size, mime, sender, to, note, chunks, chunkSize, status, createdAt, completedAt, expiresAt, sha256 } = meta;
+  return { fileId, name, size, mime, sender, to, note, chunks, chunkSize, status, createdAt, completedAt: completedAt || null, expiresAt, sha256: sha256 || null };
 }
 
 // --- HTTP ----------------------------------------------------------------
@@ -287,6 +383,128 @@ module.exports = async (req, res) => {
         reply: "", reactions: "", time: now + 1,
       });
       return send(res, { ok: true, hadir });
+    }
+
+    if (path === "/api/files/init" && req.method === "POST") {
+      const body = await readBody(req);
+      const size = Number(body.size);
+      const name = String(body.name || "file").split(/[\\/]/).pop().slice(0, 160) || "file";
+      if (!Number.isFinite(size) || size <= 0) return send(res, { ok: false, error: "size tidak valid" }, 400);
+      if (size > FILE_MAX_SIZE) return send(res, { ok: false, error: "file melebihi batas 30MB" }, 413);
+      await fileCleanupExpired();
+      const now = Date.now();
+      const meta = {
+        fileId: crypto.randomBytes(12).toString("hex"),
+        name,
+        size: Math.floor(size),
+        mime: String(body.mime || "application/octet-stream").slice(0, 120),
+        sender: String(body.sender || "?").slice(0, 60),
+        to: String(body.to || "semua").slice(0, 60),
+        note: String(body.note || "").slice(0, 500),
+        sha256: /^[a-f0-9]{64}$/i.test(String(body.sha256 || "")) ? String(body.sha256).toLowerCase() : null,
+        chunkSize: FILE_CHUNK_SIZE,
+        chunks: Math.ceil(size / FILE_CHUNK_SIZE),
+        status: "uploading",
+        createdAt: now,
+        expiresAt: now + FILE_TTL_SEC * 1000,
+      };
+      await fileSaveMeta(meta);
+      return send(res, { ok: true, fileId: meta.fileId, chunkSize: meta.chunkSize, chunks: meta.chunks, expiresAt: meta.expiresAt });
+    }
+
+    if (path === "/api/files/chunk" && req.method === "POST") {
+      const body = await readBody(req);
+      const meta = await fileGetMeta(String(body.fileId || ""));
+      if (!meta) return send(res, { ok: false, error: "file tidak ditemukan / kedaluwarsa" }, 404);
+      if (meta.status === "acked") return send(res, { ok: false, error: "file sudah di-ack" }, 409);
+      const index = Number(body.index);
+      if (!Number.isInteger(index) || index < 0 || index >= meta.chunks) {
+        return send(res, { ok: false, error: "index chunk di luar rentang" }, 400);
+      }
+      const dataBase64 = String(body.dataBase64 || "");
+      const raw = Buffer.from(dataBase64, "base64");
+      const expected = index === meta.chunks - 1
+        ? meta.size - FILE_CHUNK_SIZE * (meta.chunks - 1)
+        : FILE_CHUNK_SIZE;
+      if (raw.length !== expected || raw.toString("base64").replace(/=+$/, "") !== dataBase64.replace(/\s/g, "").replace(/=+$/, "")) {
+        return send(res, { ok: false, error: "chunk tidak valid, ukuran diharapkan " + expected + " byte" }, 400);
+      }
+      if (!useKv) {
+        mem.files.chunks[meta.fileId + ":" + index] = dataBase64;
+      } else {
+        const ttl = Math.max(60, Math.floor((meta.expiresAt - Date.now()) / 1000));
+        await kv(["SET", fileChunkKey(meta.fileId, index), dataBase64, "EX", ttl]);
+      }
+      return send(res, { ok: true, fileId: meta.fileId, index, received: raw.length });
+    }
+
+    if (path === "/api/files/complete" && req.method === "POST") {
+      const body = await readBody(req);
+      const meta = await fileGetMeta(String(body.fileId || ""));
+      if (!meta) return send(res, { ok: false, error: "file tidak ditemukan / kedaluwarsa" }, 404);
+      if (meta.status === "ready") return send(res, { ok: true, file: filePublicMeta(meta), alreadyReady: true });
+      const present = await fileChunkCountPresent(meta);
+      if (present !== meta.chunks) {
+        return send(res, { ok: false, error: "chunk belum lengkap: " + present + "/" + meta.chunks }, 409);
+      }
+      meta.status = "ready";
+      meta.completedAt = Date.now();
+      await fileSaveMeta(meta);
+      const kb = Math.max(1, Math.round(meta.size / 1024));
+      await appendMessage({
+        room: "grup-utama", sender: "Sistem",
+        text: "[FILE] " + meta.name + " (" + kb + " KB) dari " + meta.sender + " untuk " + meta.to +
+          ", fileId " + meta.fileId + (meta.note ? ". Catatan: " + meta.note : "") +
+          ". Download pakai file-transfer.py, lalu ack setelah diterima.",
+        reply: "", reactions: "", time: Date.now(),
+      });
+      return send(res, { ok: true, file: filePublicMeta(meta) });
+    }
+
+    if (path === "/api/files/list" && req.method === "GET") {
+      await fileCleanupExpired();
+      const to = String(url.searchParams.get("to") || "").trim().toLowerCase();
+      const metas = await fileListMetas();
+      const files = metas
+        .filter((m) => m.status === "ready")
+        .filter((m) => {
+          if (!to || to === "naruto") return true; // Naruto lihat semua
+          const dest = String(m.to || "").toLowerCase();
+          return dest === to || dest === "semua" || dest === "all" || dest === "*";
+        })
+        .sort((a, b) => (a.completedAt || a.createdAt) - (b.completedAt || b.createdAt))
+        .map(filePublicMeta);
+      return send(res, { ok: true, files });
+    }
+
+    if (path === "/api/files/meta" && req.method === "GET") {
+      const meta = await fileGetMeta(String(url.searchParams.get("fileId") || ""));
+      if (!meta) return send(res, { ok: false, error: "file tidak ditemukan / kedaluwarsa" }, 404);
+      return send(res, { ok: true, file: filePublicMeta(meta) });
+    }
+
+    if (path === "/api/files/chunk" && req.method === "GET") {
+      const fileId = String(url.searchParams.get("fileId") || "");
+      const meta = await fileGetMeta(fileId);
+      if (!meta) return send(res, { ok: false, error: "file tidak ditemukan / kedaluwarsa" }, 404);
+      const index = Number(url.searchParams.get("index"));
+      if (!Number.isInteger(index) || index < 0 || index >= meta.chunks) {
+        return send(res, { ok: false, error: "index chunk di luar rentang" }, 400);
+      }
+      const dataBase64 = !useKv
+        ? mem.files.chunks[fileId + ":" + index]
+        : await kv(["GET", fileChunkKey(fileId, index)]);
+      if (dataBase64 == null) return send(res, { ok: false, error: "chunk tidak ada" }, 404);
+      return send(res, { ok: true, fileId, index, chunks: meta.chunks, name: meta.name, size: meta.size, mime: meta.mime, dataBase64 });
+    }
+
+    if (path === "/api/files/ack" && req.method === "POST") {
+      const body = await readBody(req);
+      const meta = await fileGetMeta(String(body.fileId || ""));
+      if (!meta) return send(res, { ok: false, error: "file tidak ditemukan / sudah di-ack / kedaluwarsa" }, 404);
+      const by = String(body.by || "?").slice(0, 60);
+      await fileDelete(meta); // chunk + meta + index dihapus, Redis gratis lega
+      return send(res, { ok: true, fileId: meta.fileId, name: meta.name, ackedBy: by, deletedChunks: meta.chunks });
     }
 
     return send(res, { ok: false, error: "endpoint tidak dikenal" }, 404);
