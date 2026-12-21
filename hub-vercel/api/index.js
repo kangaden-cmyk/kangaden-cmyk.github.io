@@ -54,7 +54,15 @@ const MAX_MESSAGES = 2000;
 
 const KV_URL = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL || "";
 const KV_TOKEN = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN || "";
-const useKv = !!(KV_URL && KV_TOKEN);
+// Neon Postgres jalur gratis pengganti Upstash yang kuotanya habis
+// (pilihan Kangaden 2026-12-21). Aktif hanya kalau env DATABASE_URL
+// (atau NEON_DATABASE_URL) diisi, misalnya dari integrasi Neon di
+// Vercel Marketplace; tanpa itu perilaku lama persis (Redis kalau ada,
+// kalau tidak memori). Menghapus env Neon = rollback ke Redis.
+const NEON_URL = process.env.NEON_DATABASE_URL || process.env.DATABASE_URL || "";
+const useNeon = !!NEON_URL;
+const useKv = useNeon || !!(KV_URL && KV_TOKEN);
+const storageName = useNeon ? "neon" : (KV_URL && KV_TOKEN ? "redis" : "memory");
 
 if (!globalThis.__hubStore) globalThis.__hubStore = {};
 const mem = globalThis.__hubStore;
@@ -67,6 +75,7 @@ if (!mem.files.chunks) mem.files.chunks = {};
 if (!mem.approvals || typeof mem.approvals !== "object") mem.approvals = {};
 
 async function kv(command) {
+  if (useNeon) return neonKv(command);
   const r = await fetch(KV_URL, {
     method: "POST",
     headers: { Authorization: "Bearer " + KV_TOKEN, "Content-Type": "application/json" },
@@ -75,6 +84,150 @@ async function kv(command) {
   const data = await r.json();
   if (data && data.error) throw new Error("redis: " + data.error);
   return data.result;
+}
+
+// --- Shim perintah Redis yang dipakai hub, di atas Neon SQL-over-HTTP ---
+// Hanya perintah yang benar-benar dipakai file ini: GET, SET (NX/EX), DEL,
+// EXISTS, RPUSH, LRANGE, LTRIM, LSET, HSET, HGETALL, SADD, SREM, SMEMBERS.
+// Tanpa dependency: POST https://<host non-pooler>/sql dengan header
+// Neon-Connection-String, body {query, params} atau batch {queries:[...]}.
+function neonEndpoint() {
+  const u = new URL(NEON_URL);
+  return "https://" + u.hostname.replace("-pooler", "") + "/sql";
+}
+
+async function neonSql(statements) {
+  const queries = statements.map(([query, params]) => ({ query, params: params || [] }));
+  const r = await fetch(neonEndpoint(), {
+    method: "POST",
+    headers: { "Neon-Connection-String": NEON_URL, "Content-Type": "application/json" },
+    body: JSON.stringify(queries.length === 1 ? queries[0] : { queries }),
+  });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error("neon: HTTP " + r.status + " " + (data.message || ""));
+  const results = queries.length === 1 ? [data] : (data.results || []);
+  return results.map((res) => ({
+    rows: (res.rows || []).map((row) => Array.isArray(row) ? row : Object.values(row)),
+    affected: res.rowCount == null ? 0 : Number(res.rowCount),
+  }));
+}
+
+let neonReady = null;
+function neonInit() {
+  if (!neonReady) {
+    neonReady = neonSql([
+      ["CREATE TABLE IF NOT EXISTS hub_strings (k TEXT PRIMARY KEY, v TEXT, exp BIGINT)"],
+      ["CREATE TABLE IF NOT EXISTS hub_lists (id BIGSERIAL PRIMARY KEY, k TEXT, v TEXT)"],
+      ["CREATE INDEX IF NOT EXISTS hub_lists_k ON hub_lists (k, id)"],
+      ["CREATE TABLE IF NOT EXISTS hub_hashes (k TEXT, field TEXT, v TEXT, PRIMARY KEY (k, field))"],
+      ["CREATE TABLE IF NOT EXISTS hub_sets (k TEXT, member TEXT, PRIMARY KEY (k, member))"],
+    ]).catch((e) => { neonReady = null; throw e; });
+  }
+  return neonReady;
+}
+
+async function neonKv(command) {
+  await neonInit();
+  const [cmd, ...a] = command;
+  const now = Date.now();
+  switch (cmd) {
+    case "GET": {
+      const [r] = await neonSql([["SELECT v FROM hub_strings WHERE k=$1 AND (exp IS NULL OR exp>$2)", [a[0], now]]]);
+      return r.rows.length ? r.rows[0][0] : null;
+    }
+    case "SET": {
+      let nx = false, exp = null;
+      for (let i = 2; i < a.length; i++) {
+        if (a[i] === "NX") nx = true;
+        if (a[i] === "EX") exp = now + Number(a[i + 1]) * 1000;
+      }
+      const res = await neonSql([
+        ["DELETE FROM hub_strings WHERE k=$1 AND exp IS NOT NULL AND exp<=$2", [a[0], now]],
+        nx
+          ? ["INSERT INTO hub_strings (k, v, exp) VALUES ($1, $2, $3) ON CONFLICT (k) DO NOTHING", [a[0], a[1], exp]]
+          : ["INSERT INTO hub_strings (k, v, exp) VALUES ($1, $2, $3) ON CONFLICT (k) DO UPDATE SET v=EXCLUDED.v, exp=EXCLUDED.exp", [a[0], a[1], exp]],
+      ]);
+      return res[1].affected ? "OK" : null;
+    }
+    case "DEL": {
+      const stmts = [];
+      for (const k of a) {
+        stmts.push(["DELETE FROM hub_strings WHERE k=$1", [k]]);
+        stmts.push(["DELETE FROM hub_lists WHERE k=$1", [k]]);
+        stmts.push(["DELETE FROM hub_hashes WHERE k=$1", [k]]);
+        stmts.push(["DELETE FROM hub_sets WHERE k=$1", [k]]);
+      }
+      const res = await neonSql(stmts);
+      return res.reduce((n, r) => n + (r.affected ? 1 : 0), 0);
+    }
+    case "EXISTS": {
+      const marks = a.map((_, i) => "$" + (i + 1)).join(",");
+      const [r] = await neonSql([["SELECT COUNT(*) FROM hub_strings WHERE k IN (" + marks + ") AND (exp IS NULL OR exp>$" + (a.length + 1) + ")", [...a, now]]]);
+      return Number(r.rows[0][0]);
+    }
+    case "RPUSH": {
+      const res = await neonSql([
+        ["INSERT INTO hub_lists (k, v) VALUES ($1, $2)", [a[0], a[1]]],
+        ["SELECT COUNT(*) FROM hub_lists WHERE k=$1", [a[0]]],
+      ]);
+      return Number(res[1].rows[0][0]);
+    }
+    case "LRANGE": {
+      const [cnt] = await neonSql([["SELECT COUNT(*) FROM hub_lists WHERE k=$1", [a[0]]]]);
+      const total = Number(cnt.rows[0][0]);
+      let start = Number(a[1]), stop = Number(a[2]);
+      if (start < 0) start = Math.max(0, total + start);
+      if (stop < 0) stop = total + stop;
+      if (stop < start || start >= total) return [];
+      const [r] = await neonSql([["SELECT v FROM hub_lists WHERE k=$1 ORDER BY id LIMIT $2 OFFSET $3", [a[0], stop - start + 1, start]]]);
+      return r.rows.map((row) => row[0]);
+    }
+    case "LTRIM": {
+      const [cnt] = await neonSql([["SELECT COUNT(*) FROM hub_lists WHERE k=$1", [a[0]]]]);
+      const total = Number(cnt.rows[0][0]);
+      let start = Number(a[1]), stop = Number(a[2]);
+      if (start < 0) start = Math.max(0, total + start);
+      if (stop < 0) stop = total + stop;
+      if (stop < start) {
+        await neonSql([["DELETE FROM hub_lists WHERE k=$1", [a[0]]]]);
+        return "OK";
+      }
+      await neonSql([["DELETE FROM hub_lists WHERE k=$1 AND id NOT IN (SELECT id FROM hub_lists WHERE k=$1 ORDER BY id LIMIT $2 OFFSET $3)",
+        [a[0], stop - start + 1, start]]]);
+      return "OK";
+    }
+    case "LSET": {
+      const [cnt] = await neonSql([["SELECT COUNT(*) FROM hub_lists WHERE k=$1", [a[0]]]]);
+      const total = Number(cnt.rows[0][0]);
+      let idx = Number(a[1]);
+      if (idx < 0) idx = total + idx;
+      const [r] = await neonSql([["UPDATE hub_lists SET v=$1 WHERE id=(SELECT id FROM hub_lists WHERE k=$2 ORDER BY id LIMIT 1 OFFSET $3)", [a[2], a[0], idx]]]);
+      if (!r.affected) throw new Error("neon: LSET index out of range");
+      return "OK";
+    }
+    case "HSET": {
+      const [r] = await neonSql([["INSERT INTO hub_hashes (k, field, v) VALUES ($1, $2, $3) ON CONFLICT (k, field) DO UPDATE SET v=EXCLUDED.v", [a[0], a[1], a[2]]]]);
+      return r.affected;
+    }
+    case "HGETALL": {
+      const [r] = await neonSql([["SELECT field, v FROM hub_hashes WHERE k=$1", [a[0]]]]);
+      return r.rows.flat();
+    }
+    case "SADD": {
+      const [r] = await neonSql([["INSERT INTO hub_sets (k, member) VALUES ($1, $2) ON CONFLICT (k, member) DO NOTHING", [a[0], a[1]]]]);
+      return r.affected;
+    }
+    case "SREM": {
+      const [r] = await neonSql([["DELETE FROM hub_sets WHERE k=$1 AND member=$2", [a[0], a[1]]]]);
+      return r.affected;
+    }
+    case "SMEMBERS": {
+      const [r] = await neonSql([["SELECT member FROM hub_sets WHERE k=$1", [a[0]]]]);
+      return r.rows.map((row) => row[0]);
+    }
+    default:
+      throw new Error("neon: perintah belum didukung " + cmd);
+  }
 }
 
 function parseJson(raw, fallback) {
@@ -89,17 +242,23 @@ async function legacyJson(key, fallback) {
 }
 
 // --- Pesan ---------------------------------------------------------------
-// HEMAT REDIS (2026-12-21): dulu tiap baca menarik LRANGE 0 -1 (2000 pesan)
- // + GET legacy. Sekarang hanya ekor list: 300 terakhir untuk since>0,
- // 500 untuk muatan awal. Legacy tidak dibaca lagi (data v2 sudah jalan
- // sejak per-row fix 18 Des; pesan lama tetap di salinan lokal agent).
-async function getMessages(since = 0) {
-  if (!useKv) return mem.messages.slice(since > 0 ? -300 : -500);
-  const tail = since > 0 ? -300 : -500;
-  const rows = await kv(["LRANGE", "hub:messages:v2", tail, -1]);
-  const out = (Array.isArray(rows) ? rows : [])
-    .map((r) => parseJson(r, null))
-    .filter((m) => m && typeof m === "object");
+async function getMessages() {
+  if (!useKv) return mem.messages.slice();
+  const [rows, legacy] = await Promise.all([
+    kv(["LRANGE", "hub:messages:v2", useNeon ? -500 : 0, -1]),
+    useNeon ? Promise.resolve([]) : legacyJson("messages", []),
+  ]);
+  const seen = new Set();
+  const out = [];
+  const push = (m) => {
+    if (!m || typeof m !== "object") return;
+    const k = m.time + "|" + m.sender + "|" + m.text;
+    if (seen.has(k)) return;
+    seen.add(k);
+    out.push(m);
+  };
+  (Array.isArray(legacy) ? legacy : []).forEach(push);
+  (Array.isArray(rows) ? rows : []).forEach((r) => push(parseJson(r, null)));
   out.sort((a, b) => (a.time || 0) - (b.time || 0));
   return out;
 }
@@ -145,8 +304,11 @@ async function addReaction(body) {
 // --- Presence & typing (hash, per-field atomik) --------------------------
 async function getHash(name) {
   if (!useKv) return Object.assign({}, mem[name]);
-  const flat = await kv(["HGETALL", "hub:" + name + ":v2"]);
-  const out = {};
+  const [flat, legacy] = await Promise.all([
+    kv(["HGETALL", "hub:" + name + ":v2"]),
+    legacyJson(name, {}),
+  ]);
+  const out = (legacy && typeof legacy === "object" && !Array.isArray(legacy)) ? Object.assign({}, legacy) : {};
   if (Array.isArray(flat)) {
     for (let i = 0; i + 1 < flat.length; i += 2) out[flat[i]] = parseJson(flat[i + 1], {});
   } else if (flat && typeof flat === "object") {
@@ -346,7 +508,7 @@ async function load(){
  }catch(e){showErr(e);document.getElementById("tokenBox").style.display="block"}
 }
 document.getElementById("saveToken").onclick=function(){var v=document.getElementById("token").value.trim();if(v){localStorage.setItem(KEY,v);load()}};
-load();setInterval(load,60000);
+load();setInterval(load,15000);
 </script></body></html>`;
 
 // --- HTTP ----------------------------------------------------------------
@@ -399,14 +561,11 @@ module.exports = async (req, res) => {
 
   try {
     if (path === "/api/health" && req.method === "GET") {
-      return send(res, { ok: true, time: Date.now(), storage: useKv ? "redis" : "memory" });
+      return send(res, { ok: true, time: Date.now(), storage: storageName });
     }
 
     if (path === "/api/stats" && req.method === "GET") {
-      const [all, presence, total] = await Promise.all([
-        getMessages(1), getHash("presence"),
-        useKv ? kv(["LLEN", "hub:messages:v2"]) : Promise.resolve(mem.messages.length),
-      ]);
+      const [all, presence] = await Promise.all([getMessages(), getHash("presence")]);
       const by = {};
       for (const m of all) {
         const s = String(m.sender || "?");
@@ -419,12 +578,12 @@ module.exports = async (req, res) => {
         .filter(([, v]) => v && v.online && now - (v.at || 0) < 10 * 60 * 1000)
         .map(([who]) => who);
       const agents = Object.values(by).sort((a, b) => b.lastActive - a.lastActive);
-      return send(res, { ok: true, totalMessages: Number(total) || all.length, agents, online, time: now });
+      return send(res, { ok: true, totalMessages: all.length, agents, online, time: now });
     }
 
     if (path === "/api/messages" && req.method === "GET") {
       const since = Number(url.searchParams.get("since") || 0);
-      const all = await getMessages(since);
+      const all = await getMessages();
       return send(res, { ok: true, messages: all.filter((m) => m.time > since) });
     }
 
