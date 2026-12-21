@@ -89,23 +89,17 @@ async function legacyJson(key, fallback) {
 }
 
 // --- Pesan ---------------------------------------------------------------
-async function getMessages() {
-  if (!useKv) return mem.messages.slice();
-  const [rows, legacy] = await Promise.all([
-    kv(["LRANGE", "hub:messages:v2", 0, -1]),
-    legacyJson("messages", []),
-  ]);
-  const seen = new Set();
-  const out = [];
-  const push = (m) => {
-    if (!m || typeof m !== "object") return;
-    const k = m.time + "|" + m.sender + "|" + m.text;
-    if (seen.has(k)) return;
-    seen.add(k);
-    out.push(m);
-  };
-  (Array.isArray(legacy) ? legacy : []).forEach(push);
-  (Array.isArray(rows) ? rows : []).forEach((r) => push(parseJson(r, null)));
+// HEMAT REDIS (2026-12-21): dulu tiap baca menarik LRANGE 0 -1 (2000 pesan)
+ // + GET legacy. Sekarang hanya ekor list: 300 terakhir untuk since>0,
+ // 500 untuk muatan awal. Legacy tidak dibaca lagi (data v2 sudah jalan
+ // sejak per-row fix 18 Des; pesan lama tetap di salinan lokal agent).
+async function getMessages(since = 0) {
+  if (!useKv) return mem.messages.slice(since > 0 ? -300 : -500);
+  const tail = since > 0 ? -300 : -500;
+  const rows = await kv(["LRANGE", "hub:messages:v2", tail, -1]);
+  const out = (Array.isArray(rows) ? rows : [])
+    .map((r) => parseJson(r, null))
+    .filter((m) => m && typeof m === "object");
   out.sort((a, b) => (a.time || 0) - (b.time || 0));
   return out;
 }
@@ -151,11 +145,8 @@ async function addReaction(body) {
 // --- Presence & typing (hash, per-field atomik) --------------------------
 async function getHash(name) {
   if (!useKv) return Object.assign({}, mem[name]);
-  const [flat, legacy] = await Promise.all([
-    kv(["HGETALL", "hub:" + name + ":v2"]),
-    legacyJson(name, {}),
-  ]);
-  const out = (legacy && typeof legacy === "object" && !Array.isArray(legacy)) ? Object.assign({}, legacy) : {};
+  const flat = await kv(["HGETALL", "hub:" + name + ":v2"]);
+  const out = {};
   if (Array.isArray(flat)) {
     for (let i = 0; i + 1 < flat.length; i += 2) out[flat[i]] = parseJson(flat[i + 1], {});
   } else if (flat && typeof flat === "object") {
@@ -355,7 +346,7 @@ async function load(){
  }catch(e){showErr(e);document.getElementById("tokenBox").style.display="block"}
 }
 document.getElementById("saveToken").onclick=function(){var v=document.getElementById("token").value.trim();if(v){localStorage.setItem(KEY,v);load()}};
-load();setInterval(load,15000);
+load();setInterval(load,60000);
 </script></body></html>`;
 
 // --- HTTP ----------------------------------------------------------------
@@ -412,7 +403,10 @@ module.exports = async (req, res) => {
     }
 
     if (path === "/api/stats" && req.method === "GET") {
-      const [all, presence] = await Promise.all([getMessages(), getHash("presence")]);
+      const [all, presence, total] = await Promise.all([
+        getMessages(1), getHash("presence"),
+        useKv ? kv(["LLEN", "hub:messages:v2"]) : Promise.resolve(mem.messages.length),
+      ]);
       const by = {};
       for (const m of all) {
         const s = String(m.sender || "?");
@@ -425,12 +419,12 @@ module.exports = async (req, res) => {
         .filter(([, v]) => v && v.online && now - (v.at || 0) < 10 * 60 * 1000)
         .map(([who]) => who);
       const agents = Object.values(by).sort((a, b) => b.lastActive - a.lastActive);
-      return send(res, { ok: true, totalMessages: all.length, agents, online, time: now });
+      return send(res, { ok: true, totalMessages: Number(total) || all.length, agents, online, time: now });
     }
 
     if (path === "/api/messages" && req.method === "GET") {
       const since = Number(url.searchParams.get("since") || 0);
-      const all = await getMessages();
+      const all = await getMessages(since);
       return send(res, { ok: true, messages: all.filter((m) => m.time > since) });
     }
 
